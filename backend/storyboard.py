@@ -101,39 +101,41 @@ def install_story(app, engine, settings, ollama, lock):
                         script=''; feedback=''
                         stages=['Script','Storyboard'] if req.index is None else ['Scene']
                         for stage in stages:
-                            for attempt in range(2):
+                            for attempt in range(3):
                                 if stage=='Script':
-                                    schema=Script; instruction=f'Write a complete voice-over for {p["duration"]} seconds, approximately {p["duration"]*2} words.'
+                                    schema=Script; instruction=f'Write ONLY the spoken voice-over as plain text, no JSON, headings or scene labels. Write approximately {p["duration"]*2} words for {p["duration"]} seconds. Use complete sentences.'
                                 elif stage=='Storyboard':
-                                    schema=Story; instruction=f'Split this voice-over into content-driven scenes, retaining its meaning and full spoken sentences: {script}. Integer durations totaling {p["duration"]}. Each scene needs duration, narration, visual, animation, screen_text, code.'
+                                    schema=Story; instruction=f'Split this voice-over into content-driven scenes, copying every word verbatim in order without adding or omitting text: {script}. Integer durations totaling {p["duration"]}. Each scene needs duration, narration, visual, animation, screen_text, code.'
                                 else:
                                     schema=Scene; instruction=f'Replace scene {req.index+1}, duration {old.duration} seconds. Neighboring context: '+json.dumps([x.narration for x in req.draft.scenes[max(0,req.index-1):req.index+2]],ensure_ascii=False)
                                 raw=''; done=False
                                 async with asyncio.timeout(s.timeout):
-                                    async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt+' '+instruction+' '+feedback,'format':schema.model_json_schema(),'stream':True,'options':options}) as r:
+                                    async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt+' '+instruction+' '+feedback,**({} if stage=='Script' else {'format':schema.model_json_schema()}),'stream':True,'options':{**options,'num_predict':min(2500,max(256,p['duration']*12))} if stage=='Script' else options}) as r:
                                         r.raise_for_status()
                                         async for line in r.aiter_lines():
                                             if not line: continue
                                             data=json.loads(line)
                                             if data.get('error'): raise ValueError(data['error'])
                                             raw+=data.get('response',''); done=data.get('done',False)
-                                            yield event(stage=stage,attempt=attempt+1,characters=len(raw),elapsed=round(time.monotonic()-started,1),tokens=data.get('eval_count'),speed=round(data['eval_count']*1e9/data['eval_duration'],2) if data.get('eval_duration') and data.get('eval_count') else None)
+                                            yield event(stage=stage,attempt=attempt+1,characters=len(raw),preview=raw if stage=='Script' else None,words=len(raw.split()) if stage=='Script' else None,elapsed=round(time.monotonic()-started,1),tokens=data.get('eval_count'),speed=round(data['eval_count']*1e9/data['eval_duration'],2) if data.get('eval_duration') and data.get('eval_count') else None)
                                 try:
                                     if not done: raise ValueError('Incomplete model response')
-                                    result=schema.model_validate_json(raw)
+                                    result=Script(narration=raw.strip()) if stage=='Script' else schema.model_validate_json(raw)
                                     if stage=='Script':
                                         script=result.narration
-                                        if not p['duration']*1.2 <= len(script.split()) <= p['duration']*3: raise ValueError('Voice-over word count outside target range')
+                                        if not p['duration']*1.2 <= len(script.split()) <= p['duration']*3: raise ValueError(f'Voice-over has {len(script.split())} words; expected {int(p["duration"]*1.2)} to {p["duration"]*3} words. Rewrite to approximately {p["duration"]*2} words.')
                                     elif stage=='Storyboard':
                                         story=normalize_durations(result,p['duration']); quality(story,p['duration'])
+                                        if ' '.join(' '.join(x.narration for x in story.scenes).split()) != ' '.join(script.split()):
+                                            raise ValueError('Scene narration must reproduce the complete approved script verbatim, in order.')
                                     else:
                                         result.duration=old.duration
                                         quality(Story(scenes=[result]),old.duration)
                                         story=req.draft.model_copy(deep=True); story.scenes[req.index]=result
                                     feedback=''; break
                                 except ValueError as e:
-                                    if attempt==1: raise
-                                    feedback='Correct the previous output: '+str(e)[:500]
+                                    if attempt==2: raise
+                                    feedback='Correct the previous output: '+str(e)[:500]+(' Previous narration: '+raw[:12000] if stage=='Script' else '')
                         validate(p,story)
                         yield event(story=story.model_dump())
                 except Exception as e: yield event(error=str(e) or 'Generation timed out')
