@@ -1,34 +1,33 @@
-import re
-import math
+import re, math, json, hashlib
 import httpx
 from fastapi import HTTPException
-
-MODEL = 'nomic-embed-text'
-def norm(s):
-    return re.sub(r'[^\w]+', '', s.casefold())
-
-def embedding(client, base, titles):
-    try:
-        r=client.post(base+'/api/embed',json={'model':MODEL,'input':titles}); r.raise_for_status()
-        vectors=r.json()['embeddings']
-        if len(vectors)!=len(titles): raise ValueError('Invalid embedding count')
-        return vectors
-    except (httpx.HTTPError, ValueError, KeyError) as e:
-        raise HTTPException(503, 'Local embedding unavailable. Run ollama pull nomic-embed-text and retry.') from e
-
+from sqlalchemy import text
+MODEL='nomic-embed-text'
+def norm(s): return re.sub(r'[^\w]+','',s.casefold())
 def cosine(a,b):
     if len(a)!=len(b): raise ValueError('Embedding dimension mismatch')
-    return sum(x*y for x,y in zip(a,b))/(math.sqrt(sum(x*x for x in a)*sum(y*y for y in b)) or 1)
+    return max(-1,min(1,sum(x*y for x,y in zip(a,b))/(math.sqrt(sum(x*x for x in a)*sum(y*y for y in b)) or 1)))
+async def vectors(engine,client,base,titles,revision):
+    keys={t:hashlib.sha256((revision+'\0'+t).encode()).hexdigest() for t in titles}
+    found={}
+    with engine.connect() as c:
+        for t,k in keys.items():
+            v=c.execute(text('SELECT vector FROM topic_embedding_cache WHERE cache_key=:k'),{'k':k}).scalar()
+            if v: found[t]=json.loads(v)
+    missing=[t for t in keys if t not in found]
+    for i in range(0,len(missing),32):
+        batch=missing[i:i+32]
+        r=await client.post(base+'/api/embed',json={'model':MODEL,'input':['search_document: '+t for t in batch]});r.raise_for_status()
+        vs=r.json()['embeddings']
+        if len(vs)!=len(batch): raise ValueError('Invalid embedding count')
+        with engine.begin() as c:
+            for t,v in zip(batch,vs):
+                found[t]=v
+                c.execute(text('INSERT IGNORE INTO topic_embedding_cache(cache_key,vector) VALUES (:k,:v)'),{'k':keys[t],'v':json.dumps(v)})
+    return found
 
-def similar(title, existing, base):
+def match(title,existing,vs):
     for old in existing:
-        if norm(title)==norm(old): return old
-    if not existing: return None
-    with httpx.Client(timeout=90) as client:
-        v=embedding(client,base,['search_document: '+title])[0]
-        for i in range(0,len(existing),32):
-            batch=existing[i:i+32]
-            vectors=embedding(client,base,['search_document: '+x for x in batch])
-            for old,w in zip(batch,vectors):
-                if cosine(v,w)>=0.85: return old
-    return None
+        if norm(title)==norm(old): return old,1.0,'exact'
+    best=max(((cosine(vs[title],vs[old]),old) for old in existing),default=(0,None))
+    return (best[1],best[0],'semantic') if best[0]>=.85 else None

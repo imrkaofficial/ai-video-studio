@@ -1,6 +1,6 @@
 import json
 import time
-from topic_similarity import similar
+from topic_similarity import vectors, match, MODEL
 import re
 import asyncio
 import httpx
@@ -101,6 +101,9 @@ def install(app, engine, settings, ollama, lock):
             r=c.execute(text('INSERT INTO projects(title,category,language,duration) VALUES (:title,:category,:language,:duration)'),dict(t))
             c.execute(text('UPDATE topics SET project_id=:pid WHERE id=:id'),{'pid':r.lastrowid,'id':id})
         return {'ok':True}
+    @router.get('/topics/generations')
+    def generations():
+        return [{**r,"result":json.loads(r["result"])} for r in rows("SELECT * FROM topic_generation_runs ORDER BY id DESC LIMIT 30")]
     @router.post('/topics/generate')
     async def generate(p:Request):
         cats=rows('SELECT * FROM topic_categories WHERE id=:id AND parent_id=0',{'id':p.category_id})
@@ -122,6 +125,14 @@ def install(app, engine, settings, ollama, lock):
             async with lock:
                 try:
                     buf=''; done=False; started=time.monotonic(); tokens=0
+                    yield event(status='Checking models',characters=0,elapsed=0)
+                    async with httpx.AsyncClient(timeout=30) as client:
+                        tags=await client.get(ollama+'/api/tags'); tags.raise_for_status()
+                        models={m['name']:m for m in tags.json()['models']}
+                        embed=models.get(MODEL) or models.get(MODEL+':latest')
+                        if not embed: raise ValueError('Missing embedding model. Run ollama pull nomic-embed-text')
+                        if s.model not in models and s.model+':latest' not in models: raise ValueError('Missing generation model: '+s.model)
+                        revision=embed.get('digest') or embed['name']
                     async with asyncio.timeout(s.timeout):
                         async with httpx.AsyncClient(timeout=s.timeout) as client:
                             async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt,'format':'json','stream':True,'options':options}) as r:
@@ -137,16 +148,30 @@ def install(app, engine, settings, ollama, lock):
                     data=json.loads(buf)['topics']; saved=0; duplicates=0
                     if not isinstance(data,list): raise ValueError('Invalid topics array')
                     yield event(status='Checking similar topics',characters=len(buf),elapsed=round(time.monotonic()-started,1))
+                    titles=list(dict.fromkeys(r['title'] for r in rows('SELECT title FROM topics UNION ALL SELECT title FROM projects')))
+                    candidates=[]; details=[]
+                    for item in data[:p.count]:
+                        title=item['title'].strip(); desc=item['description'].strip()
+                        if not norm(title) or not desc or len(title)>200 or len(desc)>2000:
+                            details.append(dict(title=title,status='invalid')); continue
+                        candidates.append((title,desc))
+                    async with httpx.AsyncClient(timeout=s.timeout) as client:
+                        vs=await vectors(engine,client,ollama,titles+[t for t,d in candidates],revision)
+                    yield event(status='Saving results',characters=len(buf),elapsed=round(time.monotonic()-started,1))
                     with engine.begin() as c:
-                        titles=[r[0] for r in c.execute(text('SELECT title FROM topics UNION ALL SELECT title FROM projects'))]
-                        keys={norm(r[0]) for r in c.execute(text('SELECT title FROM topics UNION ALL SELECT title FROM projects'))}
-                        for item in data[:p.count]:
-                            title=item['title'].strip(); desc=item['description'].strip(); key=norm(title)
-                            if not key or not desc or len(title)>200 or len(desc)>2000: continue
-                            if key in keys or await asyncio.to_thread(similar,title,titles,ollama): duplicates+=1; continue
-                            result=c.execute(text('INSERT IGNORE INTO topics(title,title_key,description,category,subcategory,language,difficulty,duration) VALUES (:title,:key,:desc,:category,:sub,:language,:difficulty,:duration)'),{**p.model_dump(),'title':title,'key':key,'desc':desc,'category':category,'sub':sub})
-                            saved+=result.rowcount; duplicates+=1-result.rowcount; keys.add(key); titles.append(title)
-                    yield event(done=True,saved=saved,duplicates=duplicates,elapsed=round(time.monotonic()-started,1),tokens=tokens)
+                        for title,desc in candidates:
+                            found=match(title,titles,vs)
+                            if found:
+                                old,score,reason=found; duplicates+=1
+                                details.append(dict(title=title,status='duplicate',matched=old,score=round(score*100,2),reason=reason)); continue
+                            result=c.execute(text('INSERT IGNORE INTO topics(title,title_key,description,category,subcategory,language,difficulty,duration) VALUES (:title,:key,:desc,:category,:sub,:language,:difficulty,:duration)'),{**p.model_dump(),'title':title,'key':norm(title),'desc':desc,'category':category,'sub':sub})
+                            if result.rowcount:
+                                saved+=1; titles.append(title); details.append(dict(title=title,status='saved',topic_id=result.lastrowid))
+                            else:
+                                duplicates+=1; details.append(dict(title=title,status='duplicate',reason='database conflict'))
+                        result=dict(saved=saved,duplicates=duplicates,elapsed=round(time.monotonic()-started,1),tokens=tokens,details=details,requested=p.count,category=category,subcategory=sub,language=p.language)
+                        c.execute(text('INSERT INTO topic_generation_runs(result) VALUES (:result)'),{'result':json.dumps(result,ensure_ascii=False)})
+                    yield event(done=True,**result)
                 except HTTPException as e: yield event(error=e.detail)
                 except Exception as e: yield event(error=str(e))
         return StreamingResponse(stream(),media_type='application/x-ndjson',headers={'X-Accel-Buffering':'no'})
@@ -154,6 +179,8 @@ def install(app, engine, settings, ollama, lock):
 
 
 def init_tables(c):
+    c.execute(text('CREATE TABLE IF NOT EXISTS topic_embedding_cache (cache_key CHAR(64) PRIMARY KEY, vector LONGTEXT NOT NULL)'))
+    c.execute(text('CREATE TABLE IF NOT EXISTS topic_generation_runs (id BIGINT AUTO_INCREMENT PRIMARY KEY,result LONGTEXT NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'))
     c.execute(text('CREATE TABLE IF NOT EXISTS topic_categories (id BIGINT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL,parent_id BIGINT NOT NULL DEFAULT 0,UNIQUE(name,parent_id))'))
     c.execute(text("CREATE TABLE IF NOT EXISTS topics (id BIGINT AUTO_INCREMENT PRIMARY KEY,title VARCHAR(200) NOT NULL,title_key VARCHAR(200) NOT NULL UNIQUE,description TEXT NOT NULL,category VARCHAR(100) NOT NULL,subcategory VARCHAR(100) NOT NULL,language VARCHAR(20) NOT NULL,difficulty VARCHAR(20) NOT NULL,duration INT NOT NULL,status VARCHAR(20) NOT NULL DEFAULT 'pending',project_id BIGINT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"))
     c.execute(text('CREATE TABLE IF NOT EXISTS studio_migrations (name VARCHAR(100) PRIMARY KEY)'))
