@@ -15,8 +15,12 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
+  voice:
+    build: ../voice
+    volumes: ["voice_models:/models"]
   backend:
     build: ../backend
+    volumes: ["voice_audio:/audio"]
     environment:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?required}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
@@ -36,3 +40,5 @@ services:
     ports: ["127.0.0.1:${PHPMYADMIN_PORT:-8086}:80"]
 volumes:
   db:
+  voice_models:
+  voice_audio:

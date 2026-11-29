@@ -1,3 +1,4 @@
+from voice_api import install_voice
 from storyboard import init_story, install_story
 from topics import install, init_tables
 from topic_similarity import norm
@@ -168,3 +169,4 @@ async def generate_stream(p: StreamPrompt):
 install(app, engine, settings, ollama, lock)
 
 install_story(app, engine, settings, ollama, lock)
+install_voice(app, engine)
