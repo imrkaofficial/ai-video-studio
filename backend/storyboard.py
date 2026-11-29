@@ -12,6 +12,8 @@ class Scene(BaseModel):
     animation: str = Field(min_length=1,max_length=2000)
     screen_text: str = Field(default='',max_length=2000)
     code: str = Field(default='',max_length=5000)
+    visual_status: str = 'ai'
+    visual_error: str = ''
 
 class Story(BaseModel):
     scenes: list[Scene] = Field(min_length=1,max_length=30)
@@ -37,7 +39,7 @@ class VisualPlan(BaseModel):
 LANGUAGE_RULES = {
     'English': 'Write only natural spoken English.',
     'Hindi': 'केवल हिंदी में देवनागरी लिपि में बोलने योग्य वाक्य लिखें। तकनीकी शब्द अंग्रेज़ी में हो सकते हैं। पूरा अंग्रेज़ी वाक्य नहीं लिखें।',
-    'Hinglish': 'Roman Hindi mein natural narration likho, English technical terms mix karo. Sirf English mat likho. Example: Aaj hum samjhenge ki database kaise kaam karta hai.'
+    'Hinglish': 'Hindi is the base language. Write Hindi grammar using Latin letters, with English technical nouns only where natural. Har sentence Hindi mein bolo, Roman letters mein. Example: Aaj hum samjhenge ki database kaise kaam karta hai. Jab app data maangti hai, server us request ka jawab deta hai. Sirf English mein jawab bilkul mat dena.'
 }
 HINDI_MARKERS = set('hai hain ho tha thi the ka ki ke ko se mein main hum aap tum yeh ye woh kya kaise kyun aur lekin agar toh to nahi nahin hota hoti karte karta karna samjho samjhenge chaliye aaj apne liye isko usko jata jaata sakte sakta isliye jaise jab tab bhi par'.split())
 
@@ -45,10 +47,11 @@ def check_language(script, language):
     tokens = re.findall(r"[A-Za-z]+", script.lower())
     devanagari = len(re.findall(r'[\u0900-\u097f]', script))
     letters = sum(c.isalpha() for c in script)
+    latin = sum(len(t) for t in tokens)
     markers = sum(t in HINDI_MARKERS for t in tokens)
-    if language == 'Hindi' and devanagari < max(5, letters * .45):
+    if language == 'Hindi' and devanagari < max(5, (devanagari + latin) * .55):
         raise ValueError('Hindi narration must predominantly use Devanagari, not English')
-    if language == 'Hinglish' and (devanagari > 0 or markers < max(3, len(tokens)*.12)):
+    if language == 'Hinglish' and (devanagari > 0 or markers < max(3, len(tokens)*.16)):
         raise ValueError('Hinglish requires Roman Hindi grammar mixed with English, not English-only')
     if language == 'English' and (devanagari > 0 or markers > max(4,len(tokens)*.15)):
         raise ValueError('English narration must be in English')
@@ -98,6 +101,17 @@ def normalize_durations(story, target):
     return story
 
 
+def apply_fallback(scene, error):
+    # Generic editable kinetic-text plan; never pretend it is AI-designed.
+    caption = scene.narration.split()[0:10]
+    scene.screen_text = ' '.join(caption)
+    scene.visual = 'Vertical dark gradient canvas with a centered glass panel and the narration caption in large readable type.'
+    scene.animation = 'Fade in panel, reveal caption, hold, then fade out.'
+    scene.code = ''
+    scene.visual_status = 'fallback'
+    scene.visual_error = error[:500]
+
+
 def init_story(c):
     c.execute(text('CREATE TABLE IF NOT EXISTS project_storyboards (project_id BIGINT PRIMARY KEY, content JSON NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE)'))
 
@@ -124,8 +138,7 @@ def install_story(app, engine, settings, ollama, lock):
         validate(p,story)
         try: check_language(" ".join(x.narration for x in story.scenes),p["language"])
         except ValueError as e: raise HTTPException(422,str(e))
-        if any(x.visual=='Pending visual plan' or x.animation=='Pending motion plan' for x in story.scenes):
-            raise HTTPException(422,'Complete pending visual plans before saving')
+        # Drafts may contain fallback plans; language and duration still validated.
         with engine.begin() as c:
             c.execute(text('INSERT INTO project_storyboards(project_id,content) VALUES (:id,:content) ON DUPLICATE KEY UPDATE content=:content'),{'id':id,'content':story.model_dump_json()})
         return story
@@ -151,12 +164,12 @@ def install_story(app, engine, settings, ollama, lock):
                     async with httpx.AsyncClient(timeout=httpx.Timeout(s.timeout,connect=10)) as client:
                         async def ask(stage, instruction, schema=None, scene=None, total=None):
                             feedback=''
-                            max_attempts=3 if schema is None else 2
+                            max_attempts=3 if schema is None else 1
                             for attempt in range(1,max_attempts+1):
                                 raw=''; done=False
                                 try:
                                     async with asyncio.timeout(s.timeout):
-                                        async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'system': (language+' Return spoken narration only. Never include visual or production directions.' if schema is None else 'Return only valid JSON matching the schema. Visual and animation instructions in English.'),'prompt':(f'Topic: {p["title"]}. Category: {p["category"]}. '+language if schema is None else prompt)+' '+instruction+' '+feedback,**({'format':schema.model_json_schema()} if schema else {}),'stream':True,'options':{**options,'num_predict':min(3500,max(384,p['duration']*18)) if schema is None else 450, 'temperature': min(s.temperature,0.4) if schema else min(s.temperature,0.6)}}) as r:
+                                        async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'system': (language+' Return spoken narration only. Never include visual or production directions.' if schema is None else 'Return only valid JSON matching the schema. Visual and animation instructions in English. Use concise concrete descriptions.'),'prompt':(language+f'\nTopic: {p["title"]}. Category: {p["category"]}.\n' if schema is None else 'Create a vertical video scene. '+language+' applies to screen text only.')+' '+instruction+' '+feedback,**({'format':schema.model_json_schema()} if schema else {}),'stream':True,'options':{**options,'num_predict':min(3500,max(384,p['duration']*18)) if schema is None else 700, 'temperature': min(s.temperature,0.2) if schema else min(s.temperature,0.45)}}) as r:
                                             r.raise_for_status()
                                             async for line in r.aiter_lines():
                                                 if not line: continue
@@ -176,7 +189,9 @@ def install_story(app, engine, settings, ollama, lock):
                                     return
                                 except (ValueError, httpx.HTTPError, TimeoutError) as e:
                                     if attempt==max_attempts: raise ValueError(f'{stage} failed: {e}') from e
-                                    feedback='Correct this issue: '+str(e)[:400]
+                                    feedback='Previous answer rejected: '+str(e)[:400]+'. Rewrite the entire narration. '+language
+                                    if schema is None and 'Hinglish' in p['language'] and 'Hinglish' in str(e):
+                                        feedback += ' Translate the ideas into Roman Hindi, not English. Example style: Aaj hum baat karenge. Iska matlab kya hai? Chaliye ek example se samajhte hain. '+raw[:2500]
                         if req.index is None:
                             async for item in ask('Script',f'Write only spoken narration in the required language, approximately {p["duration"]*2} words. No headings, visual directions, or references to the production process. Use accurate complete sentences. Avoid blanket claims about technology.'):
                                 if isinstance(item,str): yield item
@@ -194,11 +209,13 @@ def install_story(app, engine, settings, ollama, lock):
                                     if isinstance(item,str): yield item
                                     else:
                                         for key,value in item.model_dump().items(): setattr(scene,key,value)
+                                        scene.visual_status='ai'; scene.visual_error=''
                             except ValueError as e:
                                 failed.append(i+1)
+                                apply_fallback(scene, str(e))
                                 yield event(stage='Scene needs review',scene=i+1,total=len(story.scenes),characters=0,elapsed=round(time.monotonic()-started,1))
                         if failed:
-                            yield event(story=story.model_dump(),warning='Visual planning failed for scenes '+', '.join(map(str,failed))+'. Regenerate those scenes before saving.')
+                            yield event(story=story.model_dump(),warning='Visual planning failed for scenes '+', '.join(map(str,failed))+'. Fallback plans added; review or regenerate them. Draft can be saved.')
                             return
                         validate(p,story)
                         check_language(' '.join(x.narration for x in story.scenes),p['language'])
