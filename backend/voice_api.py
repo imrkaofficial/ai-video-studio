@@ -8,7 +8,7 @@ from sqlalchemy import text
 ROOT=Path(os.getenv('VOICE_STORAGE','/audio'))
 SERVICE=os.getenv('VOICE_URL','http://voice:8000')
 LOCK=threading.Lock()
-VOICES={'English':['af_heart','am_michael'],'Hindi':['hf_alpha','hm_omega'],'Hinglish':['hf_alpha','hm_omega']}
+VOICES={'English':['af_heart','am_michael','af_bella','af_nicole','am_adam','edge:en-IN-NeerjaNeural','edge:en-IN-PrabhatNeural','edge:en-US-JennyNeural','edge:en-US-GuyNeural','edge:en-GB-SoniaNeural','edge:en-GB-RyanNeural'],'Hindi':['hf_alpha','hm_omega','edge:hi-IN-SwaraNeural','edge:hi-IN-MadhurNeural'],'Hinglish':['hf_alpha','hm_omega','edge:hi-IN-SwaraNeural','edge:hi-IN-MadhurNeural','edge:en-IN-NeerjaNeural','edge:en-IN-PrabhatNeural']}
 class Options(BaseModel):
     voice:str
     speed:float=Field(default=1,ge=.75,le=1.25)
@@ -49,7 +49,7 @@ def install_voice(app,engine):
                 with wave.open(io.BytesIO(r.content),'rb') as w:
                     if not w.getnframes(): raise ValueError('Empty audio')
             except (httpx.HTTPError,ValueError,wave.Error,EOFError) as e: raise HTTPException(502,'Voice generation failed: '+str(e))
-            f.parent.mkdir(parents=True,exist_ok=True); tmp=f.with_suffix('.tmp'); tmp.write_bytes(r.content); tmp.replace(f)
+            f.parent.mkdir(parents=True,exist_ok=True); sync_file(id,o).unlink(missing_ok=True); tmp=f.with_suffix('.tmp'); tmp.write_bytes(r.content); tmp.replace(f)
             return info(id,s,o,o.index)
         finally: LOCK.release()
     @app.get('/api/projects/{id}/voice/audio/{index}')
@@ -69,10 +69,29 @@ def install_voice(app,engine):
                 frames=w.getnframes(); rate=w.getframerate()
             result.append({'index':r['index'],'start':cursor,'duration':frames/rate}); cursor+=frames/rate
         return scenes,result,cursor
+    def sync_file(id,o):
+        key=hashlib.sha256(json.dumps([o.voice,o.speed]).encode()).hexdigest()
+        return ROOT/str(id)/('sync-'+key+'.json')
+    def signature(id,scenes,o):
+        return hashlib.sha256(json.dumps([[s['narration'],s['duration'],path(id,s,o).stat().st_mtime_ns,path(id,s,o).stat().st_size] for s in scenes],ensure_ascii=False).encode()).hexdigest()
     @app.get('/api/projects/{id}/voice/timeline')
     def get_timeline(id:int,voice:str,speed:float=1):
-        o=Options(voice=voice,speed=speed); _,rows,total=timeline(id,o)
-        return {'scenes':rows,'total':total}
+        o=Options(voice=voice,speed=speed)
+        with LOCK:
+            lang,scenes=load(id); check(lang,o)
+            try:
+                saved=json.loads(sync_file(id,o).read_text())
+                if saved['signature']==signature(id,scenes,o): return saved['timeline']
+            except (OSError,ValueError,KeyError): pass
+            return None
+    @app.post('/api/projects/{id}/voice/timeline')
+    def save_timeline(id:int,o:Options):
+        with LOCK:
+            scenes,rows,total=timeline(id,o)
+            result={'scenes':rows,'total':total}
+            f=sync_file(id,o); tmp=f.with_suffix('.tmp')
+            tmp.write_text(json.dumps({'signature':signature(id,scenes,o),'timeline':result})); tmp.replace(f)
+            return result
     @app.get('/api/projects/{id}/voice/combined')
     def combined(id:int,voice:str,speed:float=1,download:bool=False):
         from fastapi.responses import Response
