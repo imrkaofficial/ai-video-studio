@@ -1,3 +1,4 @@
+from storyboard import init_story, install_story
 from topics import install, init_tables
 from topic_similarity import norm
 import os
@@ -22,6 +23,7 @@ async def lifespan(app):
                 c.execute(text('CREATE TABLE IF NOT EXISTS projects (id BIGINT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(200) NOT NULL, category VARCHAR(100) NOT NULL, language VARCHAR(20) NOT NULL, duration INT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'))
                 c.execute(text("CREATE TABLE IF NOT EXISTS ai_settings (id INT PRIMARY KEY, config JSON NOT NULL)"))
                 init_tables(c)
+                init_story(c)
             break
         except OperationalError as exc:
             if attempt == 30:
@@ -164,3 +166,5 @@ async def generate_stream(p: StreamPrompt):
     return StreamingResponse(stream(),media_type='application/x-ndjson',headers={'X-Accel-Buffering':'no','Cache-Control':'no-cache'})
 
 install(app, engine, settings, ollama, lock)
+
+install_story(app, engine, settings, ollama, lock)
