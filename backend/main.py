@@ -52,7 +52,7 @@ async def health():
     return {'database':db,'ollama':ai,'models':models}
 @app.get('/api/projects')
 def projects():
-    with engine.connect() as c: return [dict(r) for r in c.execute(text('SELECT * FROM projects ORDER BY id DESC')).mappings()]
+    with engine.connect() as c: return [dict(r) for r in c.execute(text('SELECT p.*, EXISTS(SELECT 1 FROM project_storyboards b WHERE b.project_id=p.id) AS storyboard_saved FROM projects p ORDER BY p.id DESC')).mappings()]
 @app.post('/api/projects',status_code=201)
 def create(p:Project):
     with engine.begin() as c:

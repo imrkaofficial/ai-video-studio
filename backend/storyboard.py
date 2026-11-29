@@ -34,19 +34,42 @@ class VisualPlan(BaseModel):
     code: str = Field(default='',max_length=5000)
 
 
+LANGUAGE_RULES = {
+    'English': 'Write only natural spoken English.',
+    'Hindi': 'केवल हिंदी में देवनागरी लिपि में बोलने योग्य वाक्य लिखें। तकनीकी शब्द अंग्रेज़ी में हो सकते हैं। पूरा अंग्रेज़ी वाक्य नहीं लिखें।',
+    'Hinglish': 'Roman Hindi mein natural narration likho, English technical terms mix karo. Sirf English mat likho. Example: Aaj hum samjhenge ki database kaise kaam karta hai.'
+}
+HINDI_MARKERS = set('hai hain ho tha thi the ka ki ke ko se mein main hum aap tum yeh ye woh kya kaise kyun aur lekin agar toh to nahi nahin hota hoti karte karta karna samjho samjhenge chaliye aaj apne liye isko usko jata jaata sakte sakta isliye jaise jab tab bhi par'.split())
+
+def check_language(script, language):
+    tokens = re.findall(r"[A-Za-z]+", script.lower())
+    devanagari = len(re.findall(r'[\u0900-\u097f]', script))
+    letters = sum(c.isalpha() for c in script)
+    markers = sum(t in HINDI_MARKERS for t in tokens)
+    if language == 'Hindi' and devanagari < max(5, letters * .45):
+        raise ValueError('Hindi narration must predominantly use Devanagari, not English')
+    if language == 'Hinglish' and (devanagari > 0 or markers < max(3, len(tokens)*.12)):
+        raise ValueError('Hinglish requires Roman Hindi grammar mixed with English, not English-only')
+    if language == 'English' and (devanagari > 0 or markers > max(4,len(tokens)*.15)):
+        raise ValueError('English narration must be in English')
+    if re.search(r'(?im)^\s*(visual|animation|screen text|scene \d+|narration)\s*:', script):
+        raise ValueError('Return spoken narration only, without production directions')
+
 def split_script(script, target):
-    words = script.split()
-    count = min(30, max(1, round(target / 10)), len(words), target)
-    boundaries = [0]
-    for i in range(1, count):
-        ideal = round(len(words)*i/count)
-        low = max(boundaries[-1]+1, ideal-3)
-        high = min(len(words)-(count-i), ideal+3)
-        candidates = [j for j in range(low,high+1) if words[j-1].endswith(('.', '!', '?', '।'))]
-        boundaries.append(min(candidates,key=lambda j:abs(j-ideal)) if candidates else max(low,min(high,ideal)))
-    boundaries.append(len(words))
-    chunks = [' '.join(words[a:b]) for a,b in zip(boundaries,boundaries[1:])]
-    story = Story(scenes=[Scene(duration=max(1,len(chunk.split())), narration=chunk, visual='Pending visual plan', animation='Pending motion plan') for chunk in chunks])
+    # Never split a sentence just to meet a scene count.
+    sentences = re.split(r'(?<=[.!?।])\s+', script.strip())
+    sentences = [x.strip() for x in sentences if x.strip()]
+    count = min(30, max(1, round(target / 10)), len(sentences), target)
+    chunks = []
+    remaining = sentences[:]
+    for i in range(count):
+        group = [remaining.pop(0)]
+        ideal = (sum(len(x.split()) for x in group+remaining))/(count-i)
+        while len(remaining)>count-i-1 and abs(sum(len(x.split()) for x in group)+len(remaining[0].split())-ideal) <= abs(sum(len(x.split()) for x in group)-ideal):
+            group.append(remaining.pop(0))
+        chunks.append(' '.join(group))
+    if remaining: chunks[-1] += ' ' + ' '.join(remaining)
+    story = Story(scenes=[Scene(duration=min(180,max(1,len(chunk.split()))), narration=chunk, visual='Pending visual plan', animation='Pending motion plan') for chunk in chunks])
     return normalize_durations(story,target)
 
 
@@ -82,7 +105,7 @@ def init_story(c):
 def install_story(app, engine, settings, ollama, lock):
     def project(id):
         with engine.connect() as c:
-            p=c.execute(text('SELECT * FROM projects WHERE id=:id'),{'id':id}).mappings().first()
+            p=c.execute(text('SELECT p.*, EXISTS(SELECT 1 FROM project_storyboards b WHERE b.project_id=p.id) AS storyboard_saved FROM projects p WHERE p.id=:id'),{'id':id}).mappings().first()
             if not p: raise HTTPException(404,'Project not found')
             return dict(p)
     def read(id):
@@ -97,7 +120,10 @@ def install_story(app, engine, settings, ollama, lock):
     def get_story(id:int): return read(id)
     @app.put('/api/projects/{id}/storyboard')
     def save_story(id:int, story:Story):
-        validate(project(id),story)
+        p=project(id)
+        validate(p,story)
+        try: check_language(" ".join(x.narration for x in story.scenes),p["language"])
+        except ValueError as e: raise HTTPException(422,str(e))
         if any(x.visual=='Pending visual plan' or x.animation=='Pending motion plan' for x in story.scenes):
             raise HTTPException(422,'Complete pending visual plans before saving')
         with engine.begin() as c:
@@ -110,7 +136,7 @@ def install_story(app, engine, settings, ollama, lock):
             if not req.draft or req.index>=len(req.draft.scenes): raise HTTPException(422,'Invalid scene index')
             validate(p,req.draft)
         if lock.locked(): raise HTTPException(409,'AI busy')
-        language={'English':'English','Hindi':'Hindi in Devanagari','Hinglish':'Natural Hindi mixed with English in Roman script, not English-only'}[p['language']]
+        language=LANGUAGE_RULES[p['language']]
         prompt=f"Create an accurate engaging vertical video about {p['title']} ({p['category']}). Narration and screen text: {language}. Visual and motion instructions in English. Write natural spoken sentences, never keywords. Aim for 2 words per second. Choose structure and scene count based on content. Describe specific objects, layout, movement and sequence. Code only when relevant. No markdown."
         if req.index is not None:
             old=req.draft.scenes[req.index]
@@ -125,11 +151,12 @@ def install_story(app, engine, settings, ollama, lock):
                     async with httpx.AsyncClient(timeout=httpx.Timeout(s.timeout,connect=10)) as client:
                         async def ask(stage, instruction, schema=None, scene=None, total=None):
                             feedback=''
-                            for attempt in range(1,4):
+                            max_attempts=3 if schema is None else 2
+                            for attempt in range(1,max_attempts+1):
                                 raw=''; done=False
                                 try:
                                     async with asyncio.timeout(s.timeout):
-                                        async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt+' '+instruction+' '+feedback,**({'format':schema.model_json_schema()} if schema else {}),'stream':True,'options':{**options,'num_predict':min(2500,max(256,p['duration']*12)) if schema is None else 650}}) as r:
+                                        async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'system': (language+' Return spoken narration only. Never include visual or production directions.' if schema is None else 'Return only valid JSON matching the schema. Visual and animation instructions in English.'),'prompt':(f'Topic: {p["title"]}. Category: {p["category"]}. '+language if schema is None else prompt)+' '+instruction+' '+feedback,**({'format':schema.model_json_schema()} if schema else {}),'stream':True,'options':{**options,'num_predict':min(3500,max(384,p['duration']*18)) if schema is None else 450, 'temperature': min(s.temperature,0.4) if schema else min(s.temperature,0.6)}}) as r:
                                             r.raise_for_status()
                                             async for line in r.aiter_lines():
                                                 if not line: continue
@@ -140,6 +167,7 @@ def install_story(app, engine, settings, ollama, lock):
                                     if not done: raise ValueError('Incomplete model response')
                                     if schema is None:
                                         result=Script(narration=raw.strip())
+                                        check_language(result.narration,p['language'])
                                         if not p['duration']*1.2 <= len(raw.split()) <= p['duration']*3: raise ValueError('Voice-over word count outside target range')
                                     else:
                                         result=schema.model_validate_json(raw)
@@ -147,10 +175,10 @@ def install_story(app, engine, settings, ollama, lock):
                                     yield result
                                     return
                                 except (ValueError, httpx.HTTPError, TimeoutError) as e:
-                                    if attempt==3: raise ValueError(f'{stage} failed: {e}') from e
+                                    if attempt==max_attempts: raise ValueError(f'{stage} failed: {e}') from e
                                     feedback='Correct this issue: '+str(e)[:400]
                         if req.index is None:
-                            async for item in ask('Script',f'Write only spoken narration, approximately {p["duration"]*2} words. No headings. Use accurate complete sentences.'):
+                            async for item in ask('Script',f'Write only spoken narration in the required language, approximately {p["duration"]*2} words. No headings, visual directions, or references to the production process. Use accurate complete sentences. Avoid blanket claims about technology.'):
                                 if isinstance(item,str): yield item
                                 else: script=item.narration
                             story=split_script(script,p['duration'])
@@ -173,6 +201,7 @@ def install_story(app, engine, settings, ollama, lock):
                             yield event(story=story.model_dump(),warning='Visual planning failed for scenes '+', '.join(map(str,failed))+'. Regenerate those scenes before saving.')
                             return
                         validate(p,story)
+                        check_language(' '.join(x.narration for x in story.scenes),p['language'])
                         yield event(story=story.model_dump())
                 except Exception as e: yield event(error=str(e) or 'Generation timed out')
         return StreamingResponse(stream(),media_type='application/x-ndjson',headers={'X-Accel-Buffering':'no','Cache-Control':'no-cache'})
