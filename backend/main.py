@@ -126,3 +126,34 @@ async def generate(p:Prompt):
         s=settings(); options={'temperature':s.temperature,'num_ctx':s.context}
         if s.mode=='cpu': options['num_gpu']=0
         return await ai_call('POST','/api/generate',{'model':s.model,'prompt':p.prompt,'stream':False,'options':options},s.timeout)
+
+class StreamPrompt(Prompt):
+    model: str = Field(min_length=1,max_length=200)
+    language: Literal['Auto','English','Hindi','Hinglish'] = 'Auto'
+
+@app.post('/api/ai/stream')
+async def generate_stream(p: StreamPrompt):
+    if not p.prompt.strip(): raise HTTPException(422,'Prompt cannot be blank')
+    if lock.locked(): raise HTTPException(409,'Generation already running')
+    s=settings()
+    available=await ai_call('GET','/api/tags')
+    if p.model not in [m['name'] for m in available.get('models',[])]:
+        raise HTTPException(422,'Model is not installed')
+    options={'temperature':s.temperature,'num_ctx':s.context}
+    if s.mode=='cpu': options['num_gpu']=0
+    instructions={'Auto':'Follow the requested language.', 'English':'Respond in English.', 'Hindi':'Respond in Hindi using Devanagari.', 'Hinglish':'Respond in natural Hindi mixed with English, written in Roman script. Do not write an English-only response.'}
+    async def stream():
+        if lock.locked():
+            yield json.dumps({'error':'Generation already running'})+'\n'
+            return
+        async with lock:
+            try:
+                async with asyncio.timeout(s.timeout):
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(s.timeout,connect=10)) as client:
+                        async with client.stream('POST',ollama+'/api/generate',json={'model':p.model,'prompt':p.prompt,'system':instructions[p.language],'stream':True,'options':options}) as r:
+                            r.raise_for_status()
+                            async for line in r.aiter_lines():
+                                if line: yield line+'\n'
+            except (httpx.HTTPError,TimeoutError) as e:
+                yield json.dumps({'error': 'Generation failed or timed out: '+str(e)})+'\n'
+    return StreamingResponse(stream(),media_type='application/x-ndjson',headers={'X-Accel-Buffering':'no','Cache-Control':'no-cache'})
