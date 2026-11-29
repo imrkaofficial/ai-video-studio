@@ -59,3 +59,31 @@ def install_voice(app,engine):
         f=path(id,scenes[index],o)
         if not f.is_file(): raise HTTPException(404,'Generate current narration audio first')
         return FileResponse(f,media_type='audio/wav',filename=f'scene-{index+1}.wav',content_disposition_type='attachment' if download else 'inline')
+    def timeline(id,o):
+        lang,scenes=load(id); check(lang,o)
+        rows=[info(id,s,o,i) for i,s in enumerate(scenes)]
+        if not rows or any(r['actual'] is None for r in rows): raise HTTPException(409,'Generate all current scene audio first')
+        cursor=0; result=[]
+        for r in rows:
+            with wave.open(str(path(id,scenes[r['index']],o)),'rb') as w:
+                frames=w.getnframes(); rate=w.getframerate()
+            result.append({'index':r['index'],'start':cursor,'duration':frames/rate}); cursor+=frames/rate
+        return scenes,result,cursor
+    @app.get('/api/projects/{id}/voice/timeline')
+    def get_timeline(id:int,voice:str,speed:float=1):
+        o=Options(voice=voice,speed=speed); _,rows,total=timeline(id,o)
+        return {'scenes':rows,'total':total}
+    @app.get('/api/projects/{id}/voice/combined')
+    def combined(id:int,voice:str,speed:float=1,download:bool=False):
+        from fastapi.responses import Response
+        o=Options(voice=voice,speed=speed); scenes,_,_=timeline(id,o)
+        buf=io.BytesIO(); expected=None
+        with wave.open(buf,'wb') as out:
+            for s in scenes:
+                with wave.open(str(path(id,s,o)),'rb') as w:
+                    fmt=(w.getnchannels(),w.getsampwidth(),w.getframerate())
+                    if expected is None:
+                        expected=fmt; out.setnchannels(fmt[0]); out.setsampwidth(fmt[1]); out.setframerate(fmt[2])
+                    if fmt!=expected: raise HTTPException(409,'Audio formats differ; regenerate scenes')
+                    out.writeframes(w.readframes(w.getnframes()))
+        return Response(buf.getvalue(),media_type='audio/wav',headers={'Content-Disposition':('attachment' if download else 'inline')+'; filename="narration.wav"','Cache-Control':'no-store'})
