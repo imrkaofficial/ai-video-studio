@@ -27,6 +27,29 @@ def quality(story, target):
         if len(x.narration.split()) < max(2, int(x.duration * 0.8)) or len(x.visual.split()) < 5 or len(x.animation.split()) < 3:
             raise ValueError("Scene needs complete narration and detailed visual and motion instructions")
 
+class VisualPlan(BaseModel):
+    visual: str = Field(min_length=1,max_length=5000)
+    animation: str = Field(min_length=1,max_length=2000)
+    screen_text: str = Field(min_length=1,max_length=2000)
+    code: str = Field(default='',max_length=5000)
+
+
+def split_script(script, target):
+    words = script.split()
+    count = min(30, max(1, round(target / 10)), len(words), target)
+    boundaries = [0]
+    for i in range(1, count):
+        ideal = round(len(words)*i/count)
+        low = max(boundaries[-1]+1, ideal-3)
+        high = min(len(words)-(count-i), ideal+3)
+        candidates = [j for j in range(low,high+1) if words[j-1].endswith(('.', '!', '?', '।'))]
+        boundaries.append(min(candidates,key=lambda j:abs(j-ideal)) if candidates else max(low,min(high,ideal)))
+    boundaries.append(len(words))
+    chunks = [' '.join(words[a:b]) for a,b in zip(boundaries,boundaries[1:])]
+    story = Story(scenes=[Scene(duration=max(1,len(chunk.split())), narration=chunk, visual='Pending visual plan', animation='Pending motion plan') for chunk in chunks])
+    return normalize_durations(story,target)
+
+
 class Generate(BaseModel):
     index: int | None = Field(default=None,ge=0,le=29)
     draft: Story | None = None
@@ -75,6 +98,8 @@ def install_story(app, engine, settings, ollama, lock):
     @app.put('/api/projects/{id}/storyboard')
     def save_story(id:int, story:Story):
         validate(project(id),story)
+        if any(x.visual=='Pending visual plan' or x.animation=='Pending motion plan' for x in story.scenes):
+            raise HTTPException(422,'Complete pending visual plans before saving')
         with engine.begin() as c:
             c.execute(text('INSERT INTO project_storyboards(project_id,content) VALUES (:id,:content) ON DUPLICATE KEY UPDATE content=:content'),{'id':id,'content':story.model_dump_json()})
         return story
@@ -98,44 +123,55 @@ def install_story(app, engine, settings, ollama, lock):
                 if s.mode=='cpu': options['num_gpu']=0
                 try:
                     async with httpx.AsyncClient(timeout=httpx.Timeout(s.timeout,connect=10)) as client:
-                        script=''; feedback=''
-                        stages=['Script','Storyboard'] if req.index is None else ['Scene']
-                        for stage in stages:
-                            for attempt in range(3):
-                                if stage=='Script':
-                                    schema=Script; instruction=f'Write ONLY the spoken voice-over as plain text, no JSON, headings or scene labels. Write approximately {p["duration"]*2} words for {p["duration"]} seconds. Use complete sentences.'
-                                elif stage=='Storyboard':
-                                    schema=Story; instruction=f'Split this voice-over into content-driven scenes, copying every word verbatim in order without adding or omitting text: {script}. Integer durations totaling {p["duration"]}. Each scene needs duration, narration, visual, animation, screen_text, code.'
-                                else:
-                                    schema=Scene; instruction=f'Replace scene {req.index+1}, duration {old.duration} seconds. Neighboring context: '+json.dumps([x.narration for x in req.draft.scenes[max(0,req.index-1):req.index+2]],ensure_ascii=False)
+                        async def ask(stage, instruction, schema=None, scene=None, total=None):
+                            feedback=''
+                            for attempt in range(1,4):
                                 raw=''; done=False
-                                async with asyncio.timeout(s.timeout):
-                                    async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt+' '+instruction+' '+feedback,**({} if stage=='Script' else {'format':schema.model_json_schema()}),'stream':True,'options':{**options,'num_predict':min(2500,max(256,p['duration']*12))} if stage=='Script' else options}) as r:
-                                        r.raise_for_status()
-                                        async for line in r.aiter_lines():
-                                            if not line: continue
-                                            data=json.loads(line)
-                                            if data.get('error'): raise ValueError(data['error'])
-                                            raw+=data.get('response',''); done=data.get('done',False)
-                                            yield event(stage=stage,attempt=attempt+1,characters=len(raw),preview=raw if stage=='Script' else None,words=len(raw.split()) if stage=='Script' else None,elapsed=round(time.monotonic()-started,1),tokens=data.get('eval_count'),speed=round(data['eval_count']*1e9/data['eval_duration'],2) if data.get('eval_duration') and data.get('eval_count') else None)
                                 try:
+                                    async with asyncio.timeout(s.timeout):
+                                        async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt+' '+instruction+' '+feedback,**({'format':schema.model_json_schema()} if schema else {}),'stream':True,'options':{**options,'num_predict':min(2500,max(256,p['duration']*12)) if schema is None else 650}}) as r:
+                                            r.raise_for_status()
+                                            async for line in r.aiter_lines():
+                                                if not line: continue
+                                                data=json.loads(line)
+                                                if data.get('error'): raise ValueError(data['error'])
+                                                raw+=data.get('response',''); done=data.get('done',False)
+                                                yield event(stage=stage,attempt=attempt,scene=scene,total=total,characters=len(raw),preview=raw if schema is None else None,words=len(raw.split()) if schema is None else None,elapsed=round(time.monotonic()-started,1))
                                     if not done: raise ValueError('Incomplete model response')
-                                    result=Script(narration=raw.strip()) if stage=='Script' else schema.model_validate_json(raw)
-                                    if stage=='Script':
-                                        script=result.narration
-                                        if not p['duration']*1.2 <= len(script.split()) <= p['duration']*3: raise ValueError(f'Voice-over has {len(script.split())} words; expected {int(p["duration"]*1.2)} to {p["duration"]*3} words. Rewrite to approximately {p["duration"]*2} words.')
-                                    elif stage=='Storyboard':
-                                        story=normalize_durations(result,p['duration']); quality(story,p['duration'])
-                                        if ' '.join(' '.join(x.narration for x in story.scenes).split()) != ' '.join(script.split()):
-                                            raise ValueError('Scene narration must reproduce the complete approved script verbatim, in order.')
+                                    if schema is None:
+                                        result=Script(narration=raw.strip())
+                                        if not p['duration']*1.2 <= len(raw.split()) <= p['duration']*3: raise ValueError('Voice-over word count outside target range')
                                     else:
-                                        result.duration=old.duration
-                                        quality(Story(scenes=[result]),old.duration)
-                                        story=req.draft.model_copy(deep=True); story.scenes[req.index]=result
-                                    feedback=''; break
-                                except ValueError as e:
-                                    if attempt==2: raise
-                                    feedback='Correct the previous output: '+str(e)[:500]+(' Previous narration: '+raw[:12000] if stage=='Script' else '')
+                                        result=schema.model_validate_json(raw)
+                                        if len(result.visual.split())<5 or len(result.animation.split())<3: raise ValueError('Visual needs at least 5 words and animation at least 3 words')
+                                    yield result
+                                    return
+                                except (ValueError, httpx.HTTPError, TimeoutError) as e:
+                                    if attempt==3: raise ValueError(f'{stage} failed: {e}') from e
+                                    feedback='Correct this issue: '+str(e)[:400]
+                        if req.index is None:
+                            async for item in ask('Script',f'Write only spoken narration, approximately {p["duration"]*2} words. No headings. Use accurate complete sentences.'):
+                                if isinstance(item,str): yield item
+                                else: script=item.narration
+                            story=split_script(script,p['duration'])
+                            indices=range(len(story.scenes))
+                        else:
+                            story=req.draft.model_copy(deep=True)
+                            indices=[req.index]
+                        failed=[]
+                        for i in indices:
+                            scene=story.scenes[i]
+                            try:
+                                async for item in ask('Visual planner',f'Plan scene {i+1} of {len(story.scenes)} for {scene.duration} seconds. Fixed narration: {scene.narration!r}. Return visual (specific objects and layout, at least 5 words), animation (specific ordered motion, at least 3 words), screen_text (short meaningful caption), code (optional). Do not rewrite narration.',VisualPlan,i+1,len(story.scenes)):
+                                    if isinstance(item,str): yield item
+                                    else:
+                                        for key,value in item.model_dump().items(): setattr(scene,key,value)
+                            except ValueError as e:
+                                failed.append(i+1)
+                                yield event(stage='Scene needs review',scene=i+1,total=len(story.scenes),characters=0,elapsed=round(time.monotonic()-started,1))
+                        if failed:
+                            yield event(story=story.model_dump(),warning='Visual planning failed for scenes '+', '.join(map(str,failed))+'. Regenerate those scenes before saving.')
+                            return
                         validate(p,story)
                         yield event(story=story.model_dump())
                 except Exception as e: yield event(error=str(e) or 'Generation timed out')
