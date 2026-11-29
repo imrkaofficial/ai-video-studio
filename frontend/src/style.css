@@ -169,3 +169,14 @@ pre {
     min-width: 100%;
   }
 }
+
+.topic-item {
+  padding: 18px 0;
+  border-bottom: 1px solid #393b50;
+}
+.topic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
