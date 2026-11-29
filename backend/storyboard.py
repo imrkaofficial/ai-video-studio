@@ -21,6 +21,26 @@ class Generate(BaseModel):
     draft: Story | None = None
 
 
+def normalize_durations(story, target):
+    # Allocate integer seconds proportionally, with at least one per scene.
+    scenes = story.scenes
+    if len(scenes) > target:
+        raise ValueError('Too many scenes for project duration; regenerate with fewer scenes')
+    if sum(s.duration for s in scenes) == target:
+        return story
+    remaining = target - len(scenes)
+    weights = [s.duration for s in scenes]
+    total = sum(weights)
+    shares = [divmod(remaining * w, total) for w in weights]
+    durations = [1 + q for q, r in shares]
+    order = sorted(range(len(scenes)), key=lambda i: shares[i][1], reverse=True)
+    for i in order[:target-sum(durations)]:
+        durations[i] += 1
+    for scene, duration in zip(scenes, durations):
+        scene.duration = duration
+    return story
+
+
 def init_story(c):
     c.execute(text('CREATE TABLE IF NOT EXISTS project_storyboards (project_id BIGINT PRIMARY KEY, content JSON NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE)'))
 
@@ -55,9 +75,9 @@ def install_story(app, engine, settings, ollama, lock):
             validate(p,req.draft)
         if lock.locked(): raise HTTPException(409,'AI busy')
         language={'English':'English','Hindi':'Hindi in Devanagari','Hinglish':'Natural Hindi mixed with English in Roman script, not English-only'}[p['language']]
-        prompt=f"Create an accurate educational vertical short about {p['title']} ({p['category']}). Narration and screen text must use {language}. Visual instructions in English. Use concise narration at about 2 words per second, a strong hook, explanation, example and conclusion. Use animation labels such as diagram, code, comparison, text, timeline. No markdown."
+        prompt=f"Create an accurate educational vertical short about {p['title']} ({p['category']}). Narration and screen text must use {language}. Visual instructions in English. Use concise narration at about 2 words per second, Choose a storytelling structure and visual approach appropriate to the topic. Animation labels are descriptive, not a fixed list. No markdown."
         if req.index is None:
-            schema=Story.model_json_schema(); prompt+=f" Return 3 to 8 scenes with integer durations totaling exactly {p['duration']} seconds. Each scene has duration, narration, visual, animation, screen_text, code."
+            schema=Story.model_json_schema(); prompt+=f" Choose the number of scenes based on content and pacing, between 1 and min(30, project duration in seconds). Return integer durations totaling exactly {p['duration']} seconds. Each scene has duration, narration, visual, animation, screen_text, code."
         else:
             schema=Scene.model_json_schema(); old=req.draft.scenes[req.index]; prompt+=f" Replace only scene {req.index+1}, keep duration exactly {old.duration}. Context: {req.draft.model_dump_json()}"
         def event(**kw): return json.dumps(kw,ensure_ascii=False)+'\n'
@@ -79,7 +99,7 @@ def install_story(app, engine, settings, ollama, lock):
                                     raw+=data.get('response',''); done=data.get('done',False)
                                     yield event(characters=len(raw))
                     if not done: raise ValueError('Incomplete model response')
-                    if req.index is None: story=Story.model_validate_json(raw)
+                    if req.index is None: story=normalize_durations(Story.model_validate_json(raw), p['duration'])
                     else:
                         scene=Scene.model_validate_json(raw); scene.duration=old.duration
                         story=req.draft.model_copy(deep=True); story.scenes[req.index]=scene
