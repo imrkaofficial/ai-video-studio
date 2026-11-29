@@ -1,4 +1,4 @@
-import asyncio, json
+import asyncio, json, time, re
 import httpx
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
@@ -9,12 +9,23 @@ class Scene(BaseModel):
     duration: int = Field(ge=1, le=180)
     narration: str = Field(min_length=1,max_length=5000)
     visual: str = Field(min_length=1,max_length=5000)
-    animation: str = Field(min_length=1,max_length=100)
+    animation: str = Field(min_length=1,max_length=2000)
     screen_text: str = Field(default='',max_length=2000)
     code: str = Field(default='',max_length=5000)
 
 class Story(BaseModel):
     scenes: list[Scene] = Field(min_length=1,max_length=30)
+
+class Script(BaseModel):
+    narration: str = Field(min_length=1,max_length=12000)
+
+def quality(story, target):
+    words = sum(len(x.narration.split()) for x in story.scenes)
+    if words < target * 1.2 or words > target * 3:
+        raise ValueError(f"Narration has {words} words; expected approximately {int(target*1.2)}–{target*3} words")
+    for x in story.scenes:
+        if len(x.narration.split()) < max(2, int(x.duration * 0.8)) or len(x.visual.split()) < 5 or len(x.animation.split()) < 3:
+            raise ValueError("Scene needs complete narration and detailed visual and motion instructions")
 
 class Generate(BaseModel):
     index: int | None = Field(default=None,ge=0,le=29)
@@ -75,35 +86,55 @@ def install_story(app, engine, settings, ollama, lock):
             validate(p,req.draft)
         if lock.locked(): raise HTTPException(409,'AI busy')
         language={'English':'English','Hindi':'Hindi in Devanagari','Hinglish':'Natural Hindi mixed with English in Roman script, not English-only'}[p['language']]
-        prompt=f"Create an accurate educational vertical short about {p['title']} ({p['category']}). Narration and screen text must use {language}. Visual instructions in English. Use concise narration at about 2 words per second, Choose a storytelling structure and visual approach appropriate to the topic. Animation labels are descriptive, not a fixed list. No markdown."
-        if req.index is None:
-            schema=Story.model_json_schema(); prompt+=f" Choose the number of scenes based on content and pacing, between 1 and min(30, project duration in seconds). Return integer durations totaling exactly {p['duration']} seconds. Each scene has duration, narration, visual, animation, screen_text, code."
-        else:
-            schema=Scene.model_json_schema(); old=req.draft.scenes[req.index]; prompt+=f" Replace only scene {req.index+1}, keep duration exactly {old.duration}. Context: {req.draft.model_dump_json()}"
+        prompt=f"Create an accurate engaging vertical video about {p['title']} ({p['category']}). Narration and screen text: {language}. Visual and motion instructions in English. Write natural spoken sentences, never keywords. Aim for 2 words per second. Choose structure and scene count based on content. Describe specific objects, layout, movement and sequence. Code only when relevant. No markdown."
+        if req.index is not None:
+            old=req.draft.scenes[req.index]
         def event(**kw): return json.dumps(kw,ensure_ascii=False)+'\n'
         async def stream():
             if lock.locked(): yield event(error='AI busy'); return
             async with lock:
+                started=time.monotonic()
+                options={'temperature':s.temperature,'num_ctx':s.context,'num_predict':2500}
+                if s.mode=='cpu': options['num_gpu']=0
                 try:
-                    options={'temperature':s.temperature,'num_ctx':s.context,'num_predict':2500}
-                    if s.mode=='cpu': options['num_gpu']=0
-                    raw=''; done=False
-                    async with asyncio.timeout(s.timeout):
-                        async with httpx.AsyncClient(timeout=httpx.Timeout(s.timeout,connect=10)) as client:
-                            async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt,'format':schema,'stream':True,'options':options}) as r:
-                                r.raise_for_status()
-                                async for line in r.aiter_lines():
-                                    if not line: continue
-                                    data=json.loads(line)
-                                    if data.get('error'): raise ValueError(data['error'])
-                                    raw+=data.get('response',''); done=data.get('done',False)
-                                    yield event(characters=len(raw))
-                    if not done: raise ValueError('Incomplete model response')
-                    if req.index is None: story=normalize_durations(Story.model_validate_json(raw), p['duration'])
-                    else:
-                        scene=Scene.model_validate_json(raw); scene.duration=old.duration
-                        story=req.draft.model_copy(deep=True); story.scenes[req.index]=scene
-                    validate(p,story)
-                    yield event(story=story.model_dump())
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(s.timeout,connect=10)) as client:
+                        script=''; feedback=''
+                        stages=['Script','Storyboard'] if req.index is None else ['Scene']
+                        for stage in stages:
+                            for attempt in range(2):
+                                if stage=='Script':
+                                    schema=Script; instruction=f'Write a complete voice-over for {p["duration"]} seconds, approximately {p["duration"]*2} words.'
+                                elif stage=='Storyboard':
+                                    schema=Story; instruction=f'Split this voice-over into content-driven scenes, retaining its meaning and full spoken sentences: {script}. Integer durations totaling {p["duration"]}. Each scene needs duration, narration, visual, animation, screen_text, code.'
+                                else:
+                                    schema=Scene; instruction=f'Replace scene {req.index+1}, duration {old.duration} seconds. Neighboring context: '+json.dumps([x.narration for x in req.draft.scenes[max(0,req.index-1):req.index+2]],ensure_ascii=False)
+                                raw=''; done=False
+                                async with asyncio.timeout(s.timeout):
+                                    async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt+' '+instruction+' '+feedback,'format':schema.model_json_schema(),'stream':True,'options':options}) as r:
+                                        r.raise_for_status()
+                                        async for line in r.aiter_lines():
+                                            if not line: continue
+                                            data=json.loads(line)
+                                            if data.get('error'): raise ValueError(data['error'])
+                                            raw+=data.get('response',''); done=data.get('done',False)
+                                            yield event(stage=stage,attempt=attempt+1,characters=len(raw),elapsed=round(time.monotonic()-started,1),tokens=data.get('eval_count'),speed=round(data['eval_count']*1e9/data['eval_duration'],2) if data.get('eval_duration') and data.get('eval_count') else None)
+                                try:
+                                    if not done: raise ValueError('Incomplete model response')
+                                    result=schema.model_validate_json(raw)
+                                    if stage=='Script':
+                                        script=result.narration
+                                        if not p['duration']*1.2 <= len(script.split()) <= p['duration']*3: raise ValueError('Voice-over word count outside target range')
+                                    elif stage=='Storyboard':
+                                        story=normalize_durations(result,p['duration']); quality(story,p['duration'])
+                                    else:
+                                        result.duration=old.duration
+                                        quality(Story(scenes=[result]),old.duration)
+                                        story=req.draft.model_copy(deep=True); story.scenes[req.index]=result
+                                    feedback=''; break
+                                except ValueError as e:
+                                    if attempt==1: raise
+                                    feedback='Correct the previous output: '+str(e)[:500]
+                        validate(p,story)
+                        yield event(story=story.model_dump())
                 except Exception as e: yield event(error=str(e) or 'Generation timed out')
         return StreamingResponse(stream(),media_type='application/x-ndjson',headers={'X-Accel-Buffering':'no','Cache-Control':'no-cache'})
