@@ -1,4 +1,6 @@
 import json
+import time
+from topic_similarity import similar
 import re
 import asyncio
 import httpx
@@ -38,8 +40,39 @@ def install(app, engine, settings, ollama, lock):
         if not name: raise HTTPException(422,'Name required')
         with engine.begin() as c:
             if p.parent_id and not c.execute(text('SELECT id FROM topic_categories WHERE id=:id AND parent_id=0'),{'id':p.parent_id}).scalar(): raise HTTPException(422,'Invalid parent')
-            c.execute(text('INSERT IGNORE INTO topic_categories(name,parent_id) VALUES (:name,:parent)'),{'name':name,'parent':p.parent_id})
+            if not c.execute(text('INSERT IGNORE INTO topic_categories(name,parent_id) VALUES (:name,:parent)'),{'name':name,'parent':p.parent_id}).rowcount: raise HTTPException(409,'Category already exists')
         return categories()
+    @router.put('/categories/{id}')
+    def rename_category(id:int,p:Category):
+        name=p.name.strip()
+        if not name: raise HTTPException(422,'Name required')
+        with engine.begin() as c:
+            old=c.execute(text('SELECT * FROM topic_categories WHERE id=:id FOR UPDATE'),{'id':id}).mappings().first()
+            if not old: raise HTTPException(404,'Category not found')
+            if old['parent_id']!=p.parent_id: raise HTTPException(422,'Moving categories is not supported')
+            if c.execute(text('SELECT id FROM topic_categories WHERE name=:name AND parent_id=:parent AND id<>:id'),{'name':name,'parent':p.parent_id,'id':id}).scalar(): raise HTTPException(409,'Category already exists')
+            if p.parent_id:
+                parent=c.execute(text('SELECT name FROM topic_categories WHERE id=:id'),{'id':p.parent_id}).scalar()
+                c.execute(text('UPDATE topics SET subcategory=:name WHERE category=:parent AND subcategory=:old'),{'name':name,'parent':parent,'old':old['name']})
+            else:
+                for table in ('topics','projects'):
+                    c.execute(text(f'UPDATE {table} SET category=:name WHERE category=:old'),{'name':name,'old':old['name']})
+            c.execute(text('UPDATE topic_categories SET name=:name WHERE id=:id'),{'name':name,'id':id})
+        return {'ok':True}
+    @router.delete('/categories/{id}')
+    def delete_category(id:int):
+        with engine.begin() as c:
+            old=c.execute(text('SELECT * FROM topic_categories WHERE id=:id FOR UPDATE'),{'id':id}).mappings().first()
+            if not old: raise HTTPException(404,'Category not found')
+            if c.execute(text('SELECT id FROM topic_categories WHERE parent_id=:id'),{'id':id}).first(): raise HTTPException(409,'Category has subcategories')
+            if old['parent_id']:
+                parent=c.execute(text('SELECT name FROM topic_categories WHERE id=:id'),{'id':old['parent_id']}).scalar()
+                used=c.execute(text('SELECT id FROM topics WHERE category=:parent AND subcategory=:name'),{'parent':parent,'name':old['name']}).first()
+            else:
+                used=c.execute(text('SELECT id FROM topics WHERE category=:name UNION ALL SELECT id FROM projects WHERE category=:name'),{'name':old['name']}).first()
+            if used: raise HTTPException(409,'Category is in use')
+            c.execute(text('DELETE FROM topic_categories WHERE id=:id'),{'id':id})
+        return {'ok':True}
     @router.get('/topics')
     def topics(): return rows('SELECT * FROM topics ORDER BY id DESC')
     @router.put('/topics/{id}')
@@ -81,13 +114,14 @@ def install(app, engine, settings, ollama, lock):
         s=settings(); options={'temperature':s.temperature,'num_ctx':s.context}
         if s.mode=='cpu': options['num_gpu']=0
         existing=rows('SELECT title FROM topics UNION ALL SELECT title FROM projects')
-        prompt=f'Generate {p.count} distinct short educational video topics for {category} / {sub}, {p.difficulty}, {p.language}, {p.duration} seconds. Return only JSON object with topics array of objects containing title and description. Avoid these titles: '+json.dumps([r['title'] for r in existing][-50:],ensure_ascii=False)
+        language_rule={'English':'Write both title and description in English.', 'Hindi':'Write both title and description in Hindi using Devanagari.', 'Hinglish':'Write both title and description in natural Roman Hindi mixed with English technical terms. Example: Machine Learning kya hai? Data se computer kaise seekhta hai, simple example se samjhein.'}[p.language]
+        prompt=language_rule+f' Generate {p.count} distinct short educational video topics for {category} / {sub}, {p.difficulty}, {p.language}, {p.duration} seconds. Return only JSON object with topics array of objects containing title and description. Avoid these titles: '+json.dumps([r['title'] for r in existing][:50],ensure_ascii=False)
         def event(**kw): return json.dumps(kw,ensure_ascii=False)+'\n'
         async def stream():
             if lock.locked(): yield event(error='AI busy'); return
             async with lock:
                 try:
-                    buf=''; done=False
+                    buf=''; done=False; started=time.monotonic(); tokens=0
                     async with asyncio.timeout(s.timeout):
                         async with httpx.AsyncClient(timeout=s.timeout) as client:
                             async with client.stream('POST',ollama+'/api/generate',json={'model':s.model,'prompt':prompt,'format':'json','stream':True,'options':options}) as r:
@@ -97,19 +131,23 @@ def install(app, engine, settings, ollama, lock):
                                     obj=json.loads(line)
                                     if obj.get('error'): raise ValueError(obj['error'])
                                     buf+=obj.get('response',''); done=obj.get('done',False)
-                                    yield event(status='Generating',characters=len(buf))
+                                    tokens=obj.get('eval_count',tokens)
+                                    yield event(status='Generating',characters=len(buf),elapsed=round(time.monotonic()-started,1))
                     if not done: raise ValueError('Incomplete AI response')
                     data=json.loads(buf)['topics']; saved=0; duplicates=0
                     if not isinstance(data,list): raise ValueError('Invalid topics array')
+                    yield event(status='Checking similar topics',characters=len(buf),elapsed=round(time.monotonic()-started,1))
                     with engine.begin() as c:
+                        titles=[r[0] for r in c.execute(text('SELECT title FROM topics UNION ALL SELECT title FROM projects'))]
                         keys={norm(r[0]) for r in c.execute(text('SELECT title FROM topics UNION ALL SELECT title FROM projects'))}
                         for item in data[:p.count]:
                             title=item['title'].strip(); desc=item['description'].strip(); key=norm(title)
                             if not key or not desc or len(title)>200 or len(desc)>2000: continue
-                            if key in keys: duplicates+=1; continue
+                            if key in keys or await asyncio.to_thread(similar,title,titles,ollama): duplicates+=1; continue
                             result=c.execute(text('INSERT IGNORE INTO topics(title,title_key,description,category,subcategory,language,difficulty,duration) VALUES (:title,:key,:desc,:category,:sub,:language,:difficulty,:duration)'),{**p.model_dump(),'title':title,'key':key,'desc':desc,'category':category,'sub':sub})
-                            saved+=result.rowcount; duplicates+=1-result.rowcount; keys.add(key)
-                    yield event(done=True,saved=saved,duplicates=duplicates)
+                            saved+=result.rowcount; duplicates+=1-result.rowcount; keys.add(key); titles.append(title)
+                    yield event(done=True,saved=saved,duplicates=duplicates,elapsed=round(time.monotonic()-started,1),tokens=tokens)
+                except HTTPException as e: yield event(error=e.detail)
                 except Exception as e: yield event(error=str(e))
         return StreamingResponse(stream(),media_type='application/x-ndjson',headers={'X-Accel-Buffering':'no'})
     app.include_router(router)
@@ -118,4 +156,8 @@ def install(app, engine, settings, ollama, lock):
 def init_tables(c):
     c.execute(text('CREATE TABLE IF NOT EXISTS topic_categories (id BIGINT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(100) NOT NULL,parent_id BIGINT NOT NULL DEFAULT 0,UNIQUE(name,parent_id))'))
     c.execute(text("CREATE TABLE IF NOT EXISTS topics (id BIGINT AUTO_INCREMENT PRIMARY KEY,title VARCHAR(200) NOT NULL,title_key VARCHAR(200) NOT NULL UNIQUE,description TEXT NOT NULL,category VARCHAR(100) NOT NULL,subcategory VARCHAR(100) NOT NULL,language VARCHAR(20) NOT NULL,difficulty VARCHAR(20) NOT NULL,duration INT NOT NULL,status VARCHAR(20) NOT NULL DEFAULT 'pending',project_id BIGINT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"))
-    c.execute(text("INSERT IGNORE INTO topic_categories(name,parent_id) VALUES ('Programming',0),('AI',0),('Finance',0),('Education',0)"))
+    c.execute(text('CREATE TABLE IF NOT EXISTS studio_migrations (name VARCHAR(100) PRIMARY KEY)'))
+    if not c.execute(text("SELECT name FROM studio_migrations WHERE name='v31_category_seed'")).scalar():
+        if not c.execute(text('SELECT id FROM topic_categories LIMIT 1')).scalar():
+            c.execute(text("INSERT IGNORE INTO topic_categories(name,parent_id) VALUES ('Programming',0),('AI',0),('Finance',0),('Education',0)"))
+        c.execute(text("INSERT INTO studio_migrations(name) VALUES ('v31_category_seed')"))

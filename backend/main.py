@@ -1,4 +1,5 @@
 from topics import install, init_tables
+from topic_similarity import norm
 import os
 import asyncio
 import logging
@@ -53,6 +54,8 @@ def projects():
 @app.post('/api/projects',status_code=201)
 def create(p:Project):
     with engine.begin() as c:
+        if not norm(p.title): raise HTTPException(422,'Invalid title')
+        if any(norm(r[0])==norm(p.title) for r in c.execute(text('SELECT title FROM projects'))): raise HTTPException(409,'Project title already exists')
         r=c.execute(text('INSERT INTO projects(title,category,language,duration) VALUES (:title,:category,:language,:duration)'),p.model_dump())
         return {'id':r.lastrowid,**p.model_dump()}
 @app.delete('/api/projects/{id}')

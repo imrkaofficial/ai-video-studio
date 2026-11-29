@@ -180,3 +180,73 @@ pre {
   gap: 8px;
   margin-top: 12px;
 }
+.topic-item {
+  padding: 20px;
+  margin: 12px 0;
+  border: 1px solid #393b50;
+}
+.topic-heading,
+.category-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+}
+.category-row {
+  padding: 10px 0;
+  border-bottom: 1px solid #393b50;
+}
+.category-row span {
+  flex: 1;
+}
+.category-list {
+  margin-top: 16px;
+}
+.topic-status {
+  font-size: 12px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: #51452d;
+  color: #ffe2a0;
+}
+.topic-status.approved {
+  background: #194c3a;
+  color: #a7f3d0;
+}
+.topic-status.rejected {
+  background: #592e3c;
+  color: #fecdd3;
+}
+.topic-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.topic-filters input {
+  flex: 1;
+  min-width: 180px;
+}
+.topic-modal {
+  position: fixed;
+  inset: 0;
+  background: #000a;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  z-index: 10;
+}
+.topic-modal form {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  background: #1b2036;
+  padding: 24px;
+  border-radius: 16px;
+  width: min(600px, 100%);
+}
+.topic-modal textarea {
+  min-height: 140px;
+}
+.topic-actions {
+  align-items: center;
+}
