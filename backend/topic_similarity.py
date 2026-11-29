@@ -26,8 +26,8 @@ async def vectors(engine,client,base,titles,revision):
                 c.execute(text('INSERT IGNORE INTO topic_embedding_cache(cache_key,vector) VALUES (:k,:v)'),{'k':keys[t],'v':json.dumps(v)})
     return found
 
-def match(title,existing,vs):
+def match(title,existing,vs,threshold=.92):
     for old in existing:
         if norm(title)==norm(old): return old,1.0,'exact'
     best=max(((cosine(vs[title],vs[old]),old) for old in existing),default=(0,None))
-    return (best[1],best[0],'semantic') if best[0]>=.85 else None
+    return (best[1],best[0],'semantic') if best[0]>=threshold else None
