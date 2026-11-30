@@ -9,6 +9,8 @@ ROOT=Path(os.getenv('VOICE_STORAGE','/audio'))
 SERVICE=os.getenv('VOICE_URL','http://voice:8000')
 LOCK=threading.Lock()
 VOICES={'English':['af_heart','am_michael','af_bella','af_nicole','am_adam','edge:en-IN-NeerjaNeural','edge:en-IN-PrabhatNeural','edge:en-US-JennyNeural','edge:en-US-GuyNeural','edge:en-GB-SoniaNeural','edge:en-GB-RyanNeural'],'Hindi':['hf_alpha','hm_omega','edge:hi-IN-SwaraNeural','edge:hi-IN-MadhurNeural'],'Hinglish':['hf_alpha','hm_omega','edge:hi-IN-SwaraNeural','edge:hi-IN-MadhurNeural','edge:en-IN-NeerjaNeural','edge:en-IN-PrabhatNeural']}
+for language, code in [('English','en'),('Hindi','hi'),('Hinglish','hi')]:
+    VOICES[language].extend(f'chatterbox:{code}:{style}' for style in ('calm','natural','expressive','dramatic'))
 class Options(BaseModel):
     voice:str
     speed:float=Field(default=1,ge=.75,le=1.25)
@@ -45,7 +47,9 @@ def install_voice(app,engine):
         if not LOCK.acquire(blocking=False): raise HTTPException(409,'Voice generation already running')
         try:
             try:
-                r=httpx.post(SERVICE+'/synthesize',json={'text':s['narration'],'voice':o.voice,'speed':o.speed},timeout=600); r.raise_for_status()
+                service=os.getenv('EXPRESSIVE_URL','http://expressive:8000') if o.voice.startswith('chatterbox:') else SERVICE
+                r=httpx.post(service+'/synthesize',json={'text':s['narration'],'voice':o.voice,'speed':o.speed},timeout=600)
+                if not r.is_success: raise ValueError(r.text[:500])
                 with wave.open(io.BytesIO(r.content),'rb') as w:
                     if not w.getnframes(): raise ValueError('Empty audio')
             except (httpx.HTTPError,ValueError,wave.Error,EOFError) as e: raise HTTPException(502,'Voice generation failed: '+str(e))

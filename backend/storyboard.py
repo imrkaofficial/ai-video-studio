@@ -193,7 +193,7 @@ def install_story(app, engine, settings, ollama, lock):
                                     if schema is None and 'Hinglish' in p['language'] and 'Hinglish' in str(e):
                                         feedback += ' Translate the ideas into Roman Hindi, not English. Example style: Aaj hum baat karenge. Iska matlab kya hai? Chaliye ek example se samajhte hain. '+raw[:2500]
                         if req.index is None:
-                            async for item in ask('Script',f'Write only spoken narration in the required language, approximately {p["duration"]*2} words. No headings, visual directions, or references to the production process. Use accurate complete sentences. Avoid blanket claims about technology.'):
+                            async for item in ask('Script',f'Write only spoken narration in the required language, approximately {p["duration"]*2} words. No headings, visual directions, or references to the production process. Use a conversational creator voice: open with a compelling question or hook, vary sentence length, use natural punctuation and transitions, emphasize contrasts through wording, and finish with a memorable takeaway. Do not include emotion tags or stage directions. Use accurate complete sentences. Avoid blanket claims about technology.'):
                                 if isinstance(item,str): yield item
                                 else: script=item.narration
                             story=split_script(script,p['duration'])

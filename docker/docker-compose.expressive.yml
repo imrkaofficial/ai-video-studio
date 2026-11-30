@@ -1,0 +1,6 @@
+services:
+  expressive:
+    build: ../expressive
+    volumes: ["expressive_models:/models"]
+volumes:
+  expressive_models:

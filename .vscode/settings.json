@@ -1,5 +1,10 @@
 {
     "python-envs.defaultEnvManager": "ms-python.python:venv",
     "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
-    "python.analysis.autoSearchPaths": true
+    "python.analysis.autoSearchPaths": true,
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}/expressive/.venv/Lib/site-packages"
+    ],
+    "docker.lsp.experimental.scout.criticalHighVulnerabilities": false,
+    "docker.lsp.experimental.scout.vulnerabilities": false
 }
