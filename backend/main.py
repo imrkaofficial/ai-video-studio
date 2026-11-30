@@ -1,3 +1,4 @@
+from app_version import VERSION
 from voice_api import install_voice
 from storyboard import init_story, install_story
 from topics import install, init_tables
@@ -33,12 +34,16 @@ async def lifespan(app):
             await asyncio.sleep(3)
     yield
     engine.dispose()
-app = FastAPI(title='AI Video Studio', lifespan=lifespan, docs_url='/api/docs', openapi_url='/api/openapi.json')
+app = FastAPI(title='AI Video Studio', version=VERSION, lifespan=lifespan, docs_url='/api/docs', openapi_url='/api/openapi.json')
 class Project(BaseModel):
     title: str = Field(min_length=1,max_length=200)
     category: str = Field(min_length=1,max_length=100)
     language: Literal['English','Hindi','Hinglish']
     duration: int = Field(ge=15,le=180)
+@app.get('/api/version')
+def app_version():
+    return {'version': VERSION}
+
 @app.get('/api/health')
 async def health():
     try:
@@ -50,7 +55,7 @@ async def health():
             r=await client.get(ollama+'/api/tags'); r.raise_for_status(); models=[m['name'] for m in r.json()['models']]
         ai=True
     except Exception: ai=False; models=[]
-    return {'database':db,'ollama':ai,'models':models}
+    return {'database':db,'ollama':ai,'models':models,'version':VERSION}
 @app.get('/api/projects')
 def projects():
     with engine.connect() as c: return [dict(r) for r in c.execute(text('SELECT p.*, EXISTS(SELECT 1 FROM project_storyboards b WHERE b.project_id=p.id) AS storyboard_saved FROM projects p ORDER BY p.id DESC')).mappings()]
